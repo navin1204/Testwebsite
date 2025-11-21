@@ -1,0 +1,141 @@
+name: PR Auto-Approve/Reject
+
+on:
+  pull_request:
+    types: [opened]   # change to [opened, synchronize, reopened] if you want re-eval on updates
+
+permissions:
+  pull-requests: write   # needed to create reviews
+  issues: write          # needed to post comments
+
+jobs:
+  auto-review:
+    runs-on: ubuntu-latest
+    env:
+      API_ENDPOINT: ${{ secrets.PR_DECISION_API_ENDPOINT }}  # set in repo secrets
+      API_KEY: ${{ secrets.PR_DECISION_API_KEY }}            # optional, set if your API requires auth
+    steps:
+      - name: Run decision and apply review
+        uses: actions/github-script@v7
+        with:
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          script: |
+            // node18 has global fetch in GitHub Actions runner
+            const prNumber = context.payload.pull_request.number;
+            const owner = context.repo.owner;
+            const repo = context.repo.repo;
+
+            core.info(`PR #${prNumber} detected. Calling decision API...`);
+
+            // Build request to external API. Adjust payload/headers to match your API contract.
+            const body = {
+              pr_number: prNumber,
+              repo,
+              owner,
+              // optionally include other data; remove if unnecessary
+            };
+
+            const headers = {
+              'Content-Type': 'application/json',
+            };
+            if (process.env.API_KEY) headers['Authorization'] = `Bearer ${process.env.API_KEY}`;
+
+            let apiRes;
+            try {
+              apiRes = await fetch(process.env.API_ENDPOINT, {
+                method: 'POST',
+                headers,
+                body: JSON.stringify(body),
+                // optionally set timeout or other options
+              });
+            } catch (err) {
+              core.error(`Network error calling decision API: ${err}`);
+              // Post a comment to notify humans and fail the job so they can intervene
+              await github.rest.issues.createComment({
+                owner, repo, issue_number: prNumber,
+                body: `❗️ Failed to call decision API: ${err.message || String(err)}`
+              });
+              throw err;
+            }
+
+            const text = await apiRes.text();
+            core.info(`Raw API response: ${text.substring(0, 1000)}`);
+
+            // Try to parse JSON; if not JSON, accept plain text like "APPROVE" or "REJECT: reason"
+            let decision = null;
+            let message = null;
+            try {
+              const j = JSON.parse(text);
+              // Expecting something like { decision: "APPROVE"|"REJECT", message: "..." }
+              if (j.decision) {
+                decision = String(j.decision).trim().toUpperCase();
+                message = j.message ? String(j.message) : null;
+              } else {
+                // fallback if API returns { result: "APPROVE" }
+                const keys = ['result', 'status', 'decision'];
+                for (const k of keys) {
+                  if (j[k]) {
+                    decision = String(j[k]).trim().toUpperCase();
+                    break;
+                  }
+                }
+                message = JSON.stringify(j);
+              }
+            } catch (e) {
+              // not JSON — handle plain text
+              const plain = text.trim();
+              // possible formats:
+              // "APPROVE"
+              // "REJECT"
+              // "REJECT: reason here"
+              const idx = plain.indexOf(':');
+              if (idx !== -1) {
+                decision = plain.slice(0, idx).trim().toUpperCase();
+                message = plain.slice(idx + 1).trim();
+              } else {
+                decision = plain.toUpperCase();
+              }
+            }
+
+            if (!decision) {
+              // Unknown response; notify and fail
+              await github.rest.issues.createComment({
+                owner, repo, issue_number: prNumber,
+                body: `❗️ Decision API returned unknown response:\n\`\`\`\n${text}\n\`\`\``
+              });
+              throw new Error('Unknown decision from API');
+            }
+
+            core.info(`Decision parsed: ${decision}`);
+            const safeMessage = message || `Decision: ${decision}`;
+
+            if (decision === 'APPROVE') {
+              // Approve the pull request
+              await github.rest.pulls.createReview({
+                owner, repo, pull_number: prNumber,
+                event: 'APPROVE',
+                body: `Auto-approved by decision API.\n\n${safeMessage}`
+              });
+              // Optionally leave a comment summarizing the decision (redundant with review body)
+              await github.rest.issues.createComment({
+                owner, repo, issue_number: prNumber,
+                body: `✅ Pull request automatically approved by decision API.\n\n${safeMessage}`
+              });
+              core.info('PR approved.');
+            } else {
+              // Any response other than APPROVE we treat as rejection/request changes
+              // Use 'REQUEST_CHANGES' to block merging and give a message
+              const reviewBody = `Auto-requested changes by decision API.\n\n${safeMessage}`;
+              await github.rest.pulls.createReview({
+                owner, repo, pull_number: prNumber,
+                event: 'REQUEST_CHANGES',
+                body: reviewBody
+              });
+
+              // Create a separate comment with the API message (so it's easy to read)
+              await github.rest.issues.createComment({
+                owner, repo, issue_number: prNumber,
+                body: `⛔ Pull request automatically rejected by decision API.\n\n${safeMessage}`
+              });
+              core.info('PR requested changes / rejected.');
+            }
